@@ -1,0 +1,211 @@
+import json, os
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+from typing import Literal
+from fastapi import FastAPI, Depends, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from sqlalchemy import select, func
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session as DBSession
+from .db import Session
+from .models import Subject, Task, StudySession, Interval, Timer, Settings, FinishKey, now
+
+app=FastAPI(title='StudyFlow API')
+app.add_middleware(CORSMiddleware,allow_origins=os.getenv('CORS_ORIGINS','http://localhost:5173').split(','),allow_methods=['*'],allow_headers=['*'])
+KST=ZoneInfo('Asia/Seoul')
+def db():
+    with Session() as s: yield s
+def fail(message,status=400): raise HTTPException(status,detail={'code':'error','message':message})
+def get(s,model,id):
+    value=s.get(model,id)
+    if not value: fail('대상을 찾을 수 없습니다.',404)
+    return value
+def dump(o): return {c.name:getattr(o,c.name) for c in o.__table__.columns}
+def save(s,o):
+    try: s.add(o); s.commit(); s.refresh(o); return dump(o)
+    except IntegrityError: s.rollback(); fail('중복되거나 연결된 데이터가 올바르지 않습니다.',409)
+def local_day(t): return t.astimezone(KST).date()
+def seconds_by_day(s,start,end):
+    result={}
+    for i in s.scalars(select(Interval).where(Interval.ended_at>start,Interval.started_at<end)):
+        a=max(i.started_at,start); b=min(i.ended_at,end)
+        while a<b:
+            boundary=datetime.combine(local_day(a)+timedelta(days=1),datetime.min.time(),KST).astimezone(timezone.utc)
+            stop=min(b,boundary)
+            key=local_day(a).isoformat(); result[key]=result.get(key,0)+(stop-a).total_seconds(); a=stop
+    return result
+class SubjectIn(BaseModel):
+    name:str=Field(min_length=1,max_length=80)
+    color:str=Field(default='#5b69d6',pattern=r'^#[0-9a-fA-F]{6}$')
+    description:str|None=None
+class SubjectPatch(BaseModel):
+    name:str|None=Field(default=None,min_length=1,max_length=80)
+    color:str|None=Field(default=None,pattern=r'^#[0-9a-fA-F]{6}$')
+    description:str|None=None
+class TaskIn(BaseModel):
+    subject_id:str
+    title:str=Field(min_length=1,max_length=160)
+    scheduled_date:date
+    estimated_minutes:int=Field(ge=1,le=1440)
+    priority:Literal['low','medium','high']='medium'
+    status:Literal['todo','in_progress','done']='todo'
+    description:str|None=None
+class TaskPatch(BaseModel):
+    subject_id:str|None=None
+    title:str|None=Field(default=None,min_length=1,max_length=160)
+    scheduled_date:date|None=None
+    estimated_minutes:int|None=Field(default=None,ge=1,le=1440)
+    priority:Literal['low','medium','high']|None=None
+    status:Literal['todo','in_progress','done']|None=None
+    description:str|None=None
+class TimerStart(BaseModel): subject_id:str; task_id:str|None=None
+class TimerFinish(BaseModel): key:str=Field(min_length=1,max_length=100); note:str|None=None; focus_rating:int|None=Field(default=None,ge=1,le=5)
+class Manual(BaseModel):
+    subject_id:str; task_id:str|None=None; started_at:datetime; ended_at:datetime
+    focus_rating:int|None=Field(default=None,ge=1,le=5); note:str|None=None
+class SessionPatch(BaseModel): note:str|None=None; focus_rating:int|None=Field(default=None,ge=1,le=5)
+class SettingsPatch(BaseModel):
+    daily_target_minutes:int|None=Field(default=None,ge=1,le=1440)
+    theme:Literal['light','dark','system']|None=None
+    subject_sort:Literal['name','created']|None=None
+@app.get('/health')
+def health(): return {'ok':True}
+@app.get('/api/v1/subjects')
+def subjects(s:DBSession=Depends(db)):
+    order=Subject.created_at if settings_row(s).subject_sort=='created' else Subject.name
+    return [dump(x) for x in s.scalars(select(Subject).order_by(order))]
+@app.post('/api/v1/subjects',status_code=201)
+def create_subject(data:SubjectIn,s:DBSession=Depends(db)): return save(s,Subject(**data.model_dump()))
+@app.patch('/api/v1/subjects/{id}')
+def patch_subject(id:str,data:SubjectPatch,s:DBSession=Depends(db)):
+    o=get(s,Subject,id)
+    for k,v in data.model_dump(exclude_unset=True).items(): setattr(o,k,v)
+    return save(s,o)
+@app.delete('/api/v1/subjects/{id}')
+def delete_subject(id:str,s:DBSession=Depends(db)):
+    o=get(s,Subject,id)
+    if s.scalar(select(func.count()).select_from(Task).where(Task.subject_id==id)) or s.scalar(select(func.count()).select_from(StudySession).where(StudySession.subject_id==id)): fail('연결된 할 일이나 공부 기록이 있어 삭제할 수 없습니다.',409)
+    s.delete(o);s.commit();return {'ok':True}
+@app.get('/api/v1/tasks')
+def tasks(from_date:date|None=Query(None,alias='from'),to:date|None=None,status:str|None=None,subject_id:str|None=None,s:DBSession=Depends(db)):
+    q=select(Task)
+    if from_date:q=q.where(Task.scheduled_date>=from_date)
+    if to:q=q.where(Task.scheduled_date<=to)
+    if status:q=q.where(Task.status==status)
+    if subject_id:q=q.where(Task.subject_id==subject_id)
+    return [dump(x) for x in s.scalars(q.order_by(Task.scheduled_date,Task.created_at))]
+@app.post('/api/v1/tasks',status_code=201)
+def create_task(data:TaskIn,s:DBSession=Depends(db)):
+    get(s,Subject,data.subject_id)
+    o=Task(**data.model_dump());o.completed_at=now() if o.status=='done' else None
+    return save(s,o)
+@app.get('/api/v1/tasks/{id}')
+def task(id:str,s:DBSession=Depends(db)): return dump(get(s,Task,id))
+@app.patch('/api/v1/tasks/{id}')
+def patch_task(id:str,data:TaskPatch,s:DBSession=Depends(db)):
+    o=get(s,Task,id); values=data.model_dump(exclude_unset=True)
+    if values.get('subject_id'):get(s,Subject,values['subject_id'])
+    for k,v in values.items():setattr(o,k,v)
+    if 'status' in values:o.completed_at=now() if o.status=='done' else None
+    return save(s,o)
+@app.delete('/api/v1/tasks/{id}')
+def delete_task(id:str,s:DBSession=Depends(db)):
+    o=get(s,Task,id)
+    for session in s.scalars(select(StudySession).where(StudySession.task_id==id)):session.task_id=None
+    timer=s.get(Timer,1)
+    if timer and timer.task_id==id:timer.task_id=None
+    s.delete(o);s.commit();return {'ok':True}
+def timer_view(t):
+    if not t:return None
+    x=dump(t);x.pop('intervals_json');x['elapsed_seconds']=t.accumulated_seconds
+    return x
+@app.get('/api/v1/timer')
+def current_timer(s:DBSession=Depends(db)):return timer_view(s.get(Timer,1))
+@app.post('/api/v1/timer/start')
+def start_timer(data:TimerStart,s:DBSession=Depends(db)):
+    get(s,Subject,data.subject_id)
+    if data.task_id and get(s,Task,data.task_id).subject_id!=data.subject_id:fail('할 일의 과목이 다릅니다.')
+    if s.get(Timer,1):fail('진행 중인 타이머가 있습니다.',409)
+    t=Timer(id=1,subject_id=data.subject_id,task_id=data.task_id,state='running',started_at=now(),running_since=now(),accumulated_seconds=0,intervals_json='[]')
+    s.add(t);s.commit();return timer_view(t)
+@app.post('/api/v1/timer/pause')
+def pause_timer(s:DBSession=Depends(db)):
+    t=s.get(Timer,1)
+    if not t or t.state!='running':fail('일시정지할 타이머가 없습니다.',409)
+    end=now(); spans=json.loads(t.intervals_json);spans.append([t.running_since.isoformat(),end.isoformat()]);t.intervals_json=json.dumps(spans);t.accumulated_seconds+=max(0,int((end-t.running_since).total_seconds()));t.running_since=None;t.state='paused';s.commit();return timer_view(t)
+@app.post('/api/v1/timer/resume')
+def resume_timer(s:DBSession=Depends(db)):
+    t=s.get(Timer,1)
+    if not t or t.state!='paused':fail('재개할 타이머가 없습니다.',409)
+    t.running_since=now();t.state='running';s.commit();return timer_view(t)
+@app.post('/api/v1/timer/finish')
+def finish_timer(data:TimerFinish,s:DBSession=Depends(db)):
+    existing=s.get(FinishKey,data.key)
+    if existing:return dump(get(s,StudySession,existing.session_id))
+    t=s.get(Timer,1)
+    if not t:fail('종료할 타이머가 없습니다.',409)
+    end=now();spans=json.loads(t.intervals_json)
+    if t.state=='running':spans.append([t.running_since.isoformat(),end.isoformat()])
+    focused=sum(max(0,int((datetime.fromisoformat(b)-datetime.fromisoformat(a)).total_seconds())) for a,b in spans)
+    if focused<1:fail('1초 이상 집중한 뒤 저장하세요.')
+    o=StudySession(subject_id=t.subject_id,task_id=t.task_id,started_at=t.started_at,ended_at=end,focused_seconds=focused,focus_rating=data.focus_rating,note=data.note,source='timer')
+    s.add(o);s.flush()
+    for a,b in spans:s.add(Interval(session_id=o.id,started_at=datetime.fromisoformat(a),ended_at=datetime.fromisoformat(b)))
+    s.add(FinishKey(key=data.key,session_id=o.id));s.delete(t);s.commit();return dump(o)
+@app.get('/api/v1/sessions')
+def sessions(from_date:date|None=Query(None,alias='from'),to:date|None=None,subject_id:str|None=None,s:DBSession=Depends(db)):
+    q=select(StudySession)
+    if from_date:q=q.where(StudySession.ended_at>=datetime.combine(from_date,datetime.min.time(),KST).astimezone(timezone.utc))
+    if to:q=q.where(StudySession.started_at<datetime.combine(to+timedelta(days=1),datetime.min.time(),KST).astimezone(timezone.utc))
+    if subject_id:q=q.where(StudySession.subject_id==subject_id)
+    return [dump(x) for x in s.scalars(q.order_by(StudySession.started_at.desc()))]
+@app.post('/api/v1/sessions/manual',status_code=201)
+def manual(data:Manual,s:DBSession=Depends(db)):
+    get(s,Subject,data.subject_id)
+    if data.task_id and get(s,Task,data.task_id).subject_id!=data.subject_id:fail('할 일의 과목이 다릅니다.')
+    a=data.started_at;b=data.ended_at
+    if not a.tzinfo or not b.tzinfo or b<=a or (b-a)>timedelta(hours=24):fail('시작·종료 시각을 확인하세요.')
+    if s.scalar(select(func.count()).select_from(Interval).where(Interval.started_at<b,Interval.ended_at>a)):fail('기존 공부 기록과 시간이 겹칩니다.',409)
+    o=StudySession(**data.model_dump(exclude={'started_at','ended_at'}),started_at=a,ended_at=b,focused_seconds=int((b-a).total_seconds()),source='manual')
+    s.add(o);s.flush();s.add(Interval(session_id=o.id,started_at=a,ended_at=b));s.commit();return dump(o)
+@app.patch('/api/v1/sessions/{id}')
+def patch_session(id:str,data:SessionPatch,s:DBSession=Depends(db)):
+    o=get(s,StudySession,id)
+    for k,v in data.model_dump(exclude_unset=True).items():setattr(o,k,v)
+    return save(s,o)
+@app.delete('/api/v1/sessions/{id}')
+def delete_session(id:str,s:DBSession=Depends(db)):
+    o=get(s,StudySession,id)
+    s.query(Interval).filter(Interval.session_id==id).delete();s.query(FinishKey).filter(FinishKey.session_id==id).delete();s.delete(o);s.commit();return {'ok':True}
+def settings_row(s):
+    o=s.get(Settings,1)
+    if not o:o=Settings(id=1);s.add(o);s.commit();s.refresh(o)
+    return o
+@app.get('/api/v1/settings')
+def settings(s:DBSession=Depends(db)):return dump(settings_row(s))
+@app.patch('/api/v1/settings')
+def patch_settings(data:SettingsPatch,s:DBSession=Depends(db)):
+    o=settings_row(s)
+    for k,v in data.model_dump(exclude_unset=True).items():setattr(o,k,v)
+    return save(s,o)
+def summary(s,a,b):
+    start=datetime.combine(a,datetime.min.time(),KST).astimezone(timezone.utc);end=datetime.combine(b+timedelta(days=1),datetime.min.time(),KST).astimezone(timezone.utc)
+    daily=seconds_by_day(s,start,end);ts=list(s.scalars(select(Task).where(Task.scheduled_date>=a,Task.scheduled_date<=b)))
+    per_subject={}
+    for interval,subject_id in s.execute(select(Interval,StudySession.subject_id).join(StudySession,Interval.session_id==StudySession.id).where(Interval.ended_at>start,Interval.started_at<end)):
+        per_subject[subject_id]=per_subject.get(subject_id,0)+max(0,(min(interval.ended_at,end)-max(interval.started_at,start)).total_seconds())
+    return {'daily_seconds':daily,'total_seconds':round(sum(daily.values())),'planned_minutes':sum(t.estimated_minutes for t in ts),'completed_tasks':sum(t.status=='done' for t in ts),'total_tasks':len(ts),'by_subject':per_subject}
+@app.get('/api/v1/analytics')
+def analytics(from_date:date=Query(...,alias='from'),to:date=Query(...),s:DBSession=Depends(db)):
+    if to<from_date or (to-from_date).days>366:fail('조회 기간을 확인하세요.')
+    return summary(s,from_date,to)
+@app.get('/api/v1/dashboard')
+def dashboard(day:date=Query(default_factory=lambda:datetime.now(KST).date(),alias='date'),s:DBSession=Depends(db)):
+    today=summary(s,day,day);week=summary(s,day-timedelta(days=day.weekday()),day+timedelta(days=6-day.weekday()))
+    first=day-timedelta(days=366);daily=summary(s,first,day)['daily_seconds'];cursor=day if daily.get(day.isoformat(),0)>0 else day-timedelta(days=1);streak=0
+    while daily.get(cursor.isoformat(),0)>0:streak+=1;cursor-=timedelta(days=1)
+    return {**today,'week_seconds':week['total_seconds'],'streak':streak,'target_minutes':settings_row(s).daily_target_minutes,'tasks':[dump(x) for x in s.scalars(select(Task).where(Task.scheduled_date==day).order_by(Task.created_at))]}
+@app.get('/api/v1/export')
+def export(s:DBSession=Depends(db)):
+    return {'schema_version':1,'exported_at':now(),'subjects':[dump(x) for x in s.scalars(select(Subject))],'tasks':[dump(x) for x in s.scalars(select(Task))],'sessions':[dump(x) for x in s.scalars(select(StudySession))],'intervals':[dump(x) for x in s.scalars(select(Interval))],'settings':dump(settings_row(s))}

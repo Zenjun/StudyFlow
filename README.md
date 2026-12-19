@@ -1,0 +1,67 @@
+# StudyFlow
+
+한국어 개인 공부 플래너. 과목과 할 일, 월·주 캘린더, 서버 타이머, 공부 기록, 통계, 설정, JSON 백업을 제공합니다.
+
+## 실행
+
+Docker가 실행 중인 환경에서:
+
+```bash
+cp .env.example .env
+docker compose up --build
+```
+
+브라우저에서 http://localhost:5173 을 엽니다. API 문서는 http://localhost:8000/docs 입니다. PostgreSQL 데이터는 `pgdata` 볼륨에 보존됩니다. **기존 데이터가 있는 볼륨을 삭제하지 마세요.**
+
+로컬 개발은 PostgreSQL을 준비하고 `DATABASE_URL`을 설정한 후 다음을 실행합니다.
+
+```bash
+cd backend
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -r requirements.txt
+alembic upgrade head
+uvicorn app.main:app --reload
+```
+
+별도 터미널에서:
+
+```bash
+cd frontend
+npm ci
+npm run dev
+```
+
+## 검증
+
+```bash
+cd frontend && npm run build && npm run lint && npm test
+cd ../backend && pytest
+```
+
+## 환경 변수
+
+- `POSTGRES_PASSWORD`: DB 비밀번호. `.env`에 실제 로컬 값을 설정합니다.
+- `API_PORT`, `FRONTEND_PORT`: 호스트 포트, 기본 8000/5173.
+- `DATABASE_URL`: 로컬 API의 PostgreSQL 연결 주소.
+- `CORS_ORIGINS`: 허용할 프론트엔드 출처. 기본 `http://localhost:5173`.
+- `VITE_API_BASE_URL`: 별도 프론트엔드 배포 시 API 경로. 기본 `/api/v1`.
+
+## API와 데이터
+
+`/api/v1` 아래에 `subjects`, `tasks`, `timer`, `sessions`, `dashboard`, `analytics`, `settings`, `export`가 있습니다. 입력 검증 및 API 스키마는 `/docs`에서 확인할 수 있습니다. UTC 시각을 저장하고 날짜별 통계는 `Asia/Seoul` 기준입니다. JSON 백업에는 `schema_version`과 생성 시각이 포함되며 개인 공부 기록과 메모가 들어 있습니다.
+
+## 구현 범위
+
+Phase 0~3 MVP 기능을 구현했습니다. 후속 기능인 장기 목표, 뽀모도로, 반복 일정, 자동 재배치와 복원 기능은 아직 없습니다. 설계 선택은 [docs/DECISIONS.md](docs/DECISIONS.md)에 있습니다.
+
+인증이 없는 1인 앱이므로 Compose는 localhost에만 바인딩됩니다. 외부 공개 시 인증, TLS, 접근 제어를 추가해야 합니다.
+
+## 검증 결과 (2026-11-18)
+
+- Compose 빌드 및 PostgreSQL 마이그레이션 기동 확인.
+- 백엔드 pytest 2개 통과, 프론트엔드 Vitest 1개 통과, ESLint 및 Vite 빌드 통과.
+- Playwright에서 과목·할 일 생성, 대시보드 완료 토글, 캘린더 날짜 이동, 타이머 새로고침 복원·일시정지·종료, 통계 표시, 다크 테마 지속, 360px 가로 넘침 없음 확인.
+- API에서 타이머 종료 멱등성 및 JSON 백업 데이터 확인. 검증 데이터는 삭제하고 기본 설정을 복구했다.
+- 캘린더는 현재 모든 할 일을 읽어 클라이언트에서 기간을 표시한다. 대량 데이터용 기간별 요청 최적화는 후속 작업이다.
+- 집중 기록의 메모·집중도 수정은 API로 제공되며 현재 화면에서 직접 편집하는 UI는 후속 작업이다.
