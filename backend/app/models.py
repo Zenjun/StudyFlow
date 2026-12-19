@@ -67,3 +67,24 @@ class FinishKey(Base):
     __tablename__='finish_keys'
     key: Mapped[str]=mapped_column(String(100),primary_key=True)
     session_id: Mapped[str]=mapped_column(ForeignKey('study_sessions.id'))
+
+class Goal(Base):
+    __tablename__='goals'
+    id: Mapped[str]=mapped_column(String(36),primary_key=True,default=uid)
+    title: Mapped[str]=mapped_column(String(160))
+    description: Mapped[str|None]=mapped_column(Text)
+    start_date: Mapped[datetime]=mapped_column(Date)
+    target_date: Mapped[datetime]=mapped_column(Date)
+    status: Mapped[str]=mapped_column(String(20),default='active')
+    created_at: Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now)
+    updated_at: Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now,onupdate=now)
+    __table_args__=(CheckConstraint('target_date >= start_date',name='goal_dates_valid'),)
+
+class Milestone(Base):
+    __tablename__='milestones'
+    id: Mapped[str]=mapped_column(String(36),primary_key=True,default=uid)
+    goal_id: Mapped[str]=mapped_column(ForeignKey('goals.id',ondelete='CASCADE'),index=True)
+    title: Mapped[str]=mapped_column(String(160))
+    sort_order: Mapped[int]=mapped_column(Integer,default=0)
+    is_completed: Mapped[bool]=mapped_column(default=False)
+    completed_at: Mapped[datetime|None]=mapped_column(DateTime(timezone=True))

@@ -9,7 +9,7 @@ from sqlalchemy import select, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DBSession
 from .db import Session
-from .models import Subject, Task, StudySession, Interval, Timer, Settings, FinishKey, now
+from .models import Subject, Task, StudySession, Interval, Timer, Settings, FinishKey, Goal, Milestone, now
 
 app=FastAPI(title='StudyFlow API')
 app.add_middleware(CORSMiddleware,allow_origins=os.getenv('CORS_ORIGINS','http://localhost:5173').split(','),allow_methods=['*'],allow_headers=['*'])
@@ -69,6 +69,25 @@ class SettingsPatch(BaseModel):
     daily_target_minutes:int|None=Field(default=None,ge=1,le=1440)
     theme:Literal['light','dark','system']|None=None
     subject_sort:Literal['name','created']|None=None
+class GoalIn(BaseModel):
+    title:str=Field(min_length=1,max_length=160)
+    description:str|None=None
+    start_date:date
+    target_date:date
+    status:Literal['active','completed','paused']='active'
+class GoalPatch(BaseModel):
+    title:str|None=Field(default=None,min_length=1,max_length=160)
+    description:str|None=None
+    start_date:date|None=None
+    target_date:date|None=None
+    status:Literal['active','completed','paused']|None=None
+class MilestoneIn(BaseModel):
+    title:str=Field(min_length=1,max_length=160)
+    sort_order:int=0
+class MilestonePatch(BaseModel):
+    title:str|None=Field(default=None,min_length=1,max_length=160)
+    sort_order:int|None=None
+    is_completed:bool|None=None
 @app.get('/health')
 def health(): return {'ok':True}
 @app.get('/api/v1/subjects')
@@ -208,4 +227,51 @@ def dashboard(day:date=Query(default_factory=lambda:datetime.now(KST).date(),ali
     return {**today,'week_seconds':week['total_seconds'],'streak':streak,'target_minutes':settings_row(s).daily_target_minutes,'tasks':[dump(x) for x in s.scalars(select(Task).where(Task.scheduled_date==day).order_by(Task.created_at))]}
 @app.get('/api/v1/export')
 def export(s:DBSession=Depends(db)):
-    return {'schema_version':1,'exported_at':now(),'subjects':[dump(x) for x in s.scalars(select(Subject))],'tasks':[dump(x) for x in s.scalars(select(Task))],'sessions':[dump(x) for x in s.scalars(select(StudySession))],'intervals':[dump(x) for x in s.scalars(select(Interval))],'settings':dump(settings_row(s))}
+    return {'schema_version':2,'exported_at':now(),'subjects':[dump(x) for x in s.scalars(select(Subject))],'tasks':[dump(x) for x in s.scalars(select(Task))],'sessions':[dump(x) for x in s.scalars(select(StudySession))],'intervals':[dump(x) for x in s.scalars(select(Interval))],'settings':dump(settings_row(s)),'goals':[dump(x) for x in s.scalars(select(Goal))],'milestones':[dump(x) for x in s.scalars(select(Milestone))]}
+
+def goal_view(s,o):
+    return {**dump(o),'milestones':[dump(m) for m in s.scalars(select(Milestone).where(Milestone.goal_id==o.id).order_by(Milestone.sort_order,Milestone.id))]}
+
+@app.get('/api/v1/goals')
+def goals(s:DBSession=Depends(db)):
+    return [goal_view(s,o) for o in s.scalars(select(Goal).order_by(Goal.target_date,Goal.created_at))]
+
+@app.post('/api/v1/goals',status_code=201)
+def create_goal(data:GoalIn,s:DBSession=Depends(db)):
+    if data.target_date<data.start_date:fail('목표 종료일은 시작일보다 빠를 수 없습니다.')
+    o=Goal(**data.model_dump());save(s,o);return goal_view(s,o)
+
+@app.get('/api/v1/goals/{id}')
+def read_goal(id:str,s:DBSession=Depends(db)):return goal_view(s,get(s,Goal,id))
+
+@app.patch('/api/v1/goals/{id}')
+def patch_goal(id:str,data:GoalPatch,s:DBSession=Depends(db)):
+    o=get(s,Goal,id)
+    for k,v in data.model_dump(exclude_unset=True).items():setattr(o,k,v)
+    if o.target_date<o.start_date:fail('목표 종료일은 시작일보다 빠를 수 없습니다.')
+    save(s,o);return goal_view(s,o)
+
+@app.delete('/api/v1/goals/{id}')
+def delete_goal(id:str,s:DBSession=Depends(db)):
+    o=get(s,Goal,id)
+    s.query(Milestone).filter(Milestone.goal_id==id).delete()
+    s.delete(o);s.commit();return {'ok':True}
+
+@app.post('/api/v1/goals/{id}/milestones',status_code=201)
+def create_milestone(id:str,data:MilestoneIn,s:DBSession=Depends(db)):
+    get(s,Goal,id)
+    return save(s,Milestone(goal_id=id,**data.model_dump()))
+
+@app.patch('/api/v1/goals/{id}/milestones/{mid}')
+def patch_milestone(id:str,mid:str,data:MilestonePatch,s:DBSession=Depends(db)):
+    o=get(s,Milestone,mid)
+    if o.goal_id!=id:fail('대상을 찾을 수 없습니다.',404)
+    for k,v in data.model_dump(exclude_unset=True).items():setattr(o,k,v)
+    if 'is_completed' in data.model_fields_set:o.completed_at=now() if o.is_completed else None
+    return save(s,o)
+
+@app.delete('/api/v1/goals/{id}/milestones/{mid}')
+def delete_milestone(id:str,mid:str,s:DBSession=Depends(db)):
+    o=get(s,Milestone,mid)
+    if o.goal_id!=id:fail('대상을 찾을 수 없습니다.',404)
+    s.delete(o);s.commit();return {'ok':True}
