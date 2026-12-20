@@ -1,16 +1,18 @@
-import json, os
+import json, os, uuid
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import Literal
-from fastapi import FastAPI, Depends, HTTPException, Query
+from fastapi import FastAPI, Depends, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from sqlalchemy import select, func, text
+from sqlalchemy import select, func, text, delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DBSession
 from .db import Session
-from .models import Subject, Task, StudySession, Interval, Timer, Settings, FinishKey, Goal, Milestone, ScheduleRule, Review, now
+from .models import Subject, Task, StudySession, Interval, Timer, Settings, FinishKey, Goal, Milestone, ScheduleRule, Review, Reminder, now
 from .schedule import task_snapshot, plan_reschedule
+from .backup import parse_backup, digest, counts
+from .csv_transfer import write_tasks_csv, parse_tasks_csv, csv_digest
 
 app=FastAPI(title='StudyFlow API')
 app.add_middleware(CORSMiddleware,allow_origins=os.getenv('CORS_ORIGINS','http://localhost:5173').split(','),allow_methods=['*'],allow_headers=['*'])
@@ -75,6 +77,7 @@ class SettingsPatch(BaseModel):
     daily_target_minutes:int|None=Field(default=None,ge=1,le=1440)
     theme:Literal['light','dark','system']|None=None
     subject_sort:Literal['name','created']|None=None
+    browser_reminders_enabled:bool|None=None
 class GoalIn(BaseModel):
     title:str=Field(min_length=1,max_length=160)
     description:str|None=None
@@ -115,6 +118,31 @@ class RescheduleIn(BaseModel):
     weekdays_mask:int=Field(default=127,ge=1,le=127)
 class RescheduleApply(RescheduleIn):
     expected_snapshot:str=Field(pattern=r'^[0-9a-f]{64}$')
+class ReminderIn(BaseModel):
+    subject_id:str
+    task_id:str|None=None
+    title:str=Field(min_length=1,max_length=160)
+    due_date:date
+    repeat_days:int|None=Field(default=None,ge=1,le=365)
+class ReminderPatch(BaseModel):
+    title:str|None=Field(default=None,min_length=1,max_length=160)
+    due_date:date|None=None
+    repeat_days:int|None=Field(default=None,ge=1,le=365)
+    is_active:bool|None=None
+class ReminderComplete(BaseModel):
+    expected_due_date:date
+class ImportPreview(BaseModel):
+    backup:dict
+class ImportApply(ImportPreview):
+    expected_current_digest:str=Field(pattern=r'^[0-9a-f]{64}$')
+    expected_backup_digest:str=Field(pattern=r'^[0-9a-f]{64}$')
+    confirmation:Literal['REPLACE']
+class CsvImportPreview(BaseModel):
+    csv_text:str
+class CsvImportApply(CsvImportPreview):
+    expected_current_digest:str=Field(pattern=r'^[0-9a-f]{64}$')
+    expected_csv_digest:str=Field(pattern=r'^[0-9a-f]{64}$')
+    confirmation:Literal['APPEND']
 @app.get('/health')
 def health(): return {'ok':True}
 @app.get('/api/v1/subjects')
@@ -131,7 +159,7 @@ def patch_subject(id:str,data:SubjectPatch,s:DBSession=Depends(db)):
 @app.delete('/api/v1/subjects/{id}')
 def delete_subject(id:str,s:DBSession=Depends(db)):
     o=get(s,Subject,id)
-    if s.scalar(select(func.count()).select_from(Task).where(Task.subject_id==id)) or s.scalar(select(func.count()).select_from(StudySession).where(StudySession.subject_id==id)) or s.scalar(select(func.count()).select_from(ScheduleRule).where(ScheduleRule.subject_id==id)): fail('연결된 할 일이나 공부 기록·반복 규칙이 있어 삭제할 수 없습니다.',409)
+    if s.scalar(select(func.count()).select_from(Task).where(Task.subject_id==id)) or s.scalar(select(func.count()).select_from(StudySession).where(StudySession.subject_id==id)) or s.scalar(select(func.count()).select_from(ScheduleRule).where(ScheduleRule.subject_id==id)) or s.scalar(select(func.count()).select_from(Reminder).where(Reminder.subject_id==id)): fail('연결된 할 일이나 공부 기록·반복 규칙·복습 알림이 있어 삭제할 수 없습니다.',409)
     s.delete(o);s.commit();return {'ok':True}
 @app.get('/api/v1/tasks')
 def tasks(from_date:date|None=Query(None,alias='from'),to:date|None=None,status:str|None=None,subject_id:str|None=None,s:DBSession=Depends(db)):
@@ -159,6 +187,7 @@ def patch_task(id:str,data:TaskPatch,s:DBSession=Depends(db)):
 def delete_task(id:str,s:DBSession=Depends(db)):
     o=get(s,Task,id)
     for session in s.scalars(select(StudySession).where(StudySession.task_id==id)):session.task_id=None
+    for reminder in s.scalars(select(Reminder).where(Reminder.task_id==id)):reminder.task_id=None
     timer=s.get(Timer,1)
     if timer and timer.task_id==id:timer.task_id=None
     s.delete(o);s.commit();return {'ok':True}
@@ -299,6 +328,43 @@ def patch_settings(data:SettingsPatch,s:DBSession=Depends(db)):
     o=settings_row(s)
     for k,v in data.model_dump(exclude_unset=True).items():setattr(o,k,v)
     return save(s,o)
+
+@app.get('/api/v1/reminders')
+def reminders(due_before:date|None=None,include_inactive:bool=False,s:DBSession=Depends(db)):
+    q=select(Reminder)
+    if not include_inactive:q=q.where(Reminder.is_active.is_(True))
+    if due_before:q=q.where(Reminder.due_date<=due_before)
+    return [dump(x) for x in s.scalars(q.order_by(Reminder.due_date,Reminder.created_at))]
+
+@app.post('/api/v1/reminders',status_code=201)
+def create_reminder(data:ReminderIn,s:DBSession=Depends(db)):
+    get(s,Subject,data.subject_id)
+    if data.task_id and get(s,Task,data.task_id).subject_id!=data.subject_id:fail('할 일의 과목이 다릅니다.')
+    return save(s,Reminder(**data.model_dump(),is_active=True,completed_count=0))
+
+@app.patch('/api/v1/reminders/{id}')
+def patch_reminder(id:str,data:ReminderPatch,s:DBSession=Depends(db)):
+    reminder=get(s,Reminder,id)
+    for k,v in data.model_dump(exclude_unset=True).items():
+        if k in ('title','due_date') and v is None:fail('제목과 날짜를 입력하세요.')
+        setattr(reminder,k,v)
+    return save(s,reminder)
+
+@app.post('/api/v1/reminders/{id}/complete')
+def complete_reminder(id:str,data:ReminderComplete,s:DBSession=Depends(db)):
+    reminder=s.scalar(select(Reminder).where(Reminder.id==id).with_for_update())
+    if not reminder:fail('대상을 찾을 수 없습니다.',404)
+    if not reminder.is_active or reminder.due_date!=data.expected_due_date:fail('알림 날짜가 변경됐습니다. 다시 조회하세요.',409)
+    reminder.completed_count+=1
+    reminder.last_completed_at=now()
+    if reminder.repeat_days:
+        reminder.due_date=max(reminder.due_date,datetime.now(KST).date())+timedelta(days=reminder.repeat_days)
+    else:reminder.is_active=False
+    return save(s,reminder)
+
+@app.delete('/api/v1/reminders/{id}')
+def delete_reminder(id:str,s:DBSession=Depends(db)):
+    reminder=get(s,Reminder,id);s.delete(reminder);s.commit();return {'ok':True}
 def summary(s,a,b):
     start=datetime.combine(a,datetime.min.time(),KST).astimezone(timezone.utc);end=datetime.combine(b+timedelta(days=1),datetime.min.time(),KST).astimezone(timezone.utc)
     daily=seconds_by_day(s,start,end);ts=list(s.scalars(select(Task).where(Task.scheduled_date>=a,Task.scheduled_date<=b)))
@@ -364,9 +430,93 @@ def patch_review(id:str,data:ReviewPatch,s:DBSession=Depends(db)):
 def delete_review(id:str,s:DBSession=Depends(db)):
     review=get(s,Review,id);s.delete(review);s.commit();return {'ok':True}
 
+BACKUP_MODELS={'subjects':Subject,'tasks':Task,'sessions':StudySession,'intervals':Interval,
+    'goals':Goal,'milestones':Milestone,'schedule_rules':ScheduleRule,'reviews':Review,'reminders':Reminder}
+
+def current_backup_data(s):
+    data={name:[dump(row) for row in s.scalars(select(model).order_by(model.id))]
+        for name,model in BACKUP_MODELS.items()}
+    settings=s.get(Settings,1)
+    data['settings']=dump(settings) if settings else None
+    return data
+
+def checked_backup(raw):
+    if len(json.dumps(raw,ensure_ascii=False).encode('utf-8'))>10*1024*1024:fail('백업 파일은 10MB 이하여야 합니다.')
+    try:return parse_backup(raw)
+    except ValueError as error:fail(str(error))
+
+def backup_row_data(row):
+    return {key:str(value) if isinstance(value,uuid.UUID) else value
+        for key,value in row.model_dump().items()}
+
+@app.post('/api/v1/import/preview')
+def import_preview(data:ImportPreview,s:DBSession=Depends(db)):
+    backup=checked_backup(data.backup)
+    if s.get(Timer,1):fail('활성 타이머를 종료한 뒤 복원하세요.',409)
+    current=current_backup_data(s)
+    return {'policy':'replace_all','backup_counts':counts(backup),'current_counts':counts(current),
+        'backup_digest':digest(backup.model_dump(mode='json')),
+        'current_digest':digest(current),'exported_at':backup.exported_at}
+
+@app.post('/api/v1/import/apply')
+def import_apply(data:ImportApply,s:DBSession=Depends(db)):
+    backup=checked_backup(data.backup)
+    if digest(backup.model_dump(mode='json'))!=data.expected_backup_digest:fail('백업 파일이 변경됐습니다. 다시 미리보기를 실행하세요.',409)
+    s.execute(text('LOCK TABLE subjects, study_tasks, study_sessions, session_intervals, active_timer, user_settings, goals, milestones, schedule_rules, reviews, review_reminders, finish_keys IN ACCESS EXCLUSIVE MODE'))
+    if s.get(Timer,1):fail('활성 타이머를 종료한 뒤 복원하세요.',409)
+    if digest(current_backup_data(s))!=data.expected_current_digest:fail('현재 데이터가 변경됐습니다. 다시 미리보기를 실행하세요.',409)
+    try:
+        for model in (FinishKey,Interval,StudySession,Reminder,Task,ScheduleRule,Milestone,Goal,Review,Settings,Subject):
+            s.execute(delete(model))
+        for name in ('subjects','goals','schedule_rules','settings','reviews','tasks','milestones','sessions','intervals','reminders'):
+            rows=[getattr(backup,name)] if name=='settings' else getattr(backup,name)
+            model=Settings if name=='settings' else BACKUP_MODELS[name]
+            s.add_all(model(**backup_row_data(row)) for row in rows)
+            s.flush()
+        s.commit()
+    except IntegrityError:
+        s.rollback();fail('백업 데이터의 중복 또는 연결 제약으로 복원하지 못했습니다.',409)
+    return {'restored_counts':counts(backup)}
+
+def current_csv_state(s):
+    subjects=list(s.scalars(select(Subject).order_by(Subject.id)))
+    tasks=list(s.scalars(select(Task).order_by(Task.id)))
+    snapshot=digest({'subjects':[dump(x) for x in subjects],'tasks':[dump(x) for x in tasks]})
+    return subjects,tasks,snapshot
+
+@app.get('/api/v1/export/tasks.csv')
+def export_tasks_csv(s:DBSession=Depends(db)):
+    subjects,tasks,_=current_csv_state(s)
+    return Response(write_tasks_csv(tasks,subjects),media_type='text/csv; charset=utf-8',
+        headers={'Content-Disposition':'attachment; filename="studyflow-tasks.csv"'})
+
+@app.post('/api/v1/import/tasks-csv/preview')
+def import_tasks_csv_preview(data:CsvImportPreview,s:DBSession=Depends(db)):
+    subjects,tasks,snapshot=current_csv_state(s)
+    try:rows,skipped=parse_tasks_csv(data.csv_text,subjects,tasks)
+    except ValueError as error:fail(str(error))
+    return {'importable':rows,'skipped':skipped,'current_digest':snapshot,'csv_digest':csv_digest(data.csv_text)}
+
+@app.post('/api/v1/import/tasks-csv/apply')
+def import_tasks_csv_apply(data:CsvImportApply,s:DBSession=Depends(db)):
+    if csv_digest(data.csv_text)!=data.expected_csv_digest:fail('CSV 파일이 변경됐습니다. 다시 미리보기를 실행하세요.',409)
+    s.execute(text('LOCK TABLE subjects, study_tasks IN SHARE ROW EXCLUSIVE MODE'))
+    subjects,tasks,snapshot=current_csv_state(s)
+    if snapshot!=data.expected_current_digest:fail('현재 계획이 변경됐습니다. 다시 미리보기를 실행하세요.',409)
+    try:rows,skipped=parse_tasks_csv(data.csv_text,subjects,tasks)
+    except ValueError as error:fail(str(error))
+    for row in rows:
+        values={key:value for key,value in row.items() if key!='row'}
+        task=Task(**values)
+        if task.status=='done':task.completed_at=now()
+        s.add(task)
+    s.commit()
+    return {'created_count':len(rows),'skipped_count':len(skipped)}
+
 @app.get('/api/v1/export')
 def export(s:DBSession=Depends(db)):
-    return {'schema_version':4,'exported_at':now(),'subjects':[dump(x) for x in s.scalars(select(Subject))],'tasks':[dump(x) for x in s.scalars(select(Task))],'sessions':[dump(x) for x in s.scalars(select(StudySession))],'intervals':[dump(x) for x in s.scalars(select(Interval))],'settings':dump(settings_row(s)),'goals':[dump(x) for x in s.scalars(select(Goal))],'milestones':[dump(x) for x in s.scalars(select(Milestone))],'schedule_rules':[dump(x) for x in s.scalars(select(ScheduleRule))],'reviews':[dump(x) for x in s.scalars(select(Review))]}
+    settings_row(s)
+    return {'schema_version':5,'exported_at':now(),**current_backup_data(s)}
 
 def goal_view(s,o):
     return {**dump(o),'milestones':[dump(m) for m in s.scalars(select(Milestone).where(Milestone.goal_id==o.id).order_by(Milestone.sort_order,Milestone.id))]}

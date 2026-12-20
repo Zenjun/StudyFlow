@@ -70,6 +70,7 @@ class Settings(Base):
     daily_target_minutes: Mapped[int]=mapped_column(Integer,default=180)
     theme: Mapped[str]=mapped_column(String(10),default='system')
     subject_sort: Mapped[str]=mapped_column(String(10),default='name')
+    browser_reminders_enabled: Mapped[bool]=mapped_column(default=False)
     updated_at: Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now,onupdate=now)
 class FinishKey(Base):
     __tablename__='finish_keys'
@@ -118,3 +119,18 @@ class Review(Base):
     content: Mapped[str]=mapped_column(Text)
     created_at: Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now)
     updated_at: Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now,onupdate=now)
+
+class Reminder(Base):
+    __tablename__='review_reminders'
+    id: Mapped[str]=mapped_column(String(36),primary_key=True,default=uid)
+    subject_id: Mapped[str]=mapped_column(ForeignKey('subjects.id'))
+    task_id: Mapped[str|None]=mapped_column(ForeignKey('study_tasks.id',ondelete='SET NULL'))
+    title: Mapped[str]=mapped_column(String(160))
+    due_date: Mapped[date]=mapped_column(Date,index=True)
+    repeat_days: Mapped[int|None]=mapped_column(Integer)
+    is_active: Mapped[bool]=mapped_column(default=True)
+    completed_count: Mapped[int]=mapped_column(Integer,default=0)
+    last_completed_at: Mapped[datetime|None]=mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now)
+    updated_at: Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now,onupdate=now)
+    __table_args__=(CheckConstraint('repeat_days between 1 and 365 or repeat_days is null',name='repeat_days_valid'),)
