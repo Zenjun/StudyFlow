@@ -5,11 +5,12 @@ from typing import Literal
 from fastapi import FastAPI, Depends, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from sqlalchemy import select, func
+from sqlalchemy import select, func, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DBSession
 from .db import Session
-from .models import Subject, Task, StudySession, Interval, Timer, Settings, FinishKey, Goal, Milestone, ScheduleRule, now
+from .models import Subject, Task, StudySession, Interval, Timer, Settings, FinishKey, Goal, Milestone, ScheduleRule, Review, now
+from .schedule import task_snapshot, plan_reschedule
 
 app=FastAPI(title='StudyFlow API')
 app.add_middleware(CORSMiddleware,allow_origins=os.getenv('CORS_ORIGINS','http://localhost:5173').split(','),allow_methods=['*'],allow_headers=['*'])
@@ -102,6 +103,18 @@ class ScheduleRuleIn(BaseModel):
     weekdays_mask:int=Field(ge=1,le=127)
     start_date:date
     end_date:date
+class ReviewIn(BaseModel):
+    review_date:date
+    content:str=Field(min_length=1,max_length=5000)
+class ReviewPatch(BaseModel):
+    content:str=Field(min_length=1,max_length=5000)
+class RescheduleIn(BaseModel):
+    base_date:date
+    end_date:date
+    daily_capacity_minutes:int=Field(ge=1,le=1440)
+    weekdays_mask:int=Field(default=127,ge=1,le=127)
+class RescheduleApply(RescheduleIn):
+    expected_snapshot:str=Field(pattern=r'^[0-9a-f]{64}$')
 @app.get('/health')
 def health(): return {'ok':True}
 @app.get('/api/v1/subjects')
@@ -303,9 +316,57 @@ def dashboard(day:date=Query(default_factory=lambda:datetime.now(KST).date(),ali
     first=day-timedelta(days=366);daily=summary(s,first,day)['daily_seconds'];cursor=day if daily.get(day.isoformat(),0)>0 else day-timedelta(days=1);streak=0
     while daily.get(cursor.isoformat(),0)>0:streak+=1;cursor-=timedelta(days=1)
     return {**today,'week_seconds':week['total_seconds'],'streak':streak,'target_minutes':settings_row(s).daily_target_minutes,'tasks':[dump(x) for x in s.scalars(select(Task).where(Task.scheduled_date==day).order_by(Task.created_at))]}
+
+def validate_reschedule(data):
+    span=(data.end_date-data.base_date).days
+    if span<1 or span>366:fail('재배치 기간은 기준일 다음 날부터 최대 366일입니다.')
+
+@app.post('/api/v1/schedule/reschedule-preview')
+def reschedule_preview(data:RescheduleIn,s:DBSession=Depends(db)):
+    validate_reschedule(data)
+    tasks=list(s.scalars(select(Task)))
+    return {**plan_reschedule(tasks,data.base_date,data.end_date,data.daily_capacity_minutes,data.weekdays_mask),
+        'snapshot':task_snapshot(tasks)}
+
+@app.post('/api/v1/schedule/reschedule-apply')
+def reschedule_apply(data:RescheduleApply,s:DBSession=Depends(db)):
+    validate_reschedule(data)
+    s.execute(text('LOCK TABLE study_tasks IN SHARE ROW EXCLUSIVE MODE'))
+    tasks=list(s.scalars(select(Task).order_by(Task.id).with_for_update()))
+    if task_snapshot(tasks)!=data.expected_snapshot:fail('계획이 변경됐습니다. 다시 미리보기를 실행하세요.',409)
+    plan=plan_reschedule(tasks,data.base_date,data.end_date,data.daily_capacity_minutes,data.weekdays_mask)
+    by_id={task.id:task for task in tasks}
+    for move in plan['moves']:
+        by_id[move['task_id']].scheduled_date=date.fromisoformat(move['to_date'])
+    s.commit()
+    return {'applied_count':len(plan['moves']),'unplaced':plan['unplaced']}
+
+@app.get('/api/v1/reviews')
+def reviews(from_date:date|None=Query(None,alias='from'),to:date|None=None,s:DBSession=Depends(db)):
+    q=select(Review)
+    if from_date:q=q.where(Review.review_date>=from_date)
+    if to:q=q.where(Review.review_date<=to)
+    return [dump(review) for review in s.scalars(q.order_by(Review.review_date.desc()))]
+
+@app.post('/api/v1/reviews',status_code=201)
+def create_review(data:ReviewIn,s:DBSession=Depends(db)):
+    if data.review_date.weekday()!=0:fail('회고 날짜는 주 시작일인 월요일이어야 합니다.')
+    if not data.content.strip():fail('회고 내용을 입력하세요.')
+    return save(s,Review(review_date=data.review_date,content=data.content.strip()))
+
+@app.patch('/api/v1/reviews/{id}')
+def patch_review(id:str,data:ReviewPatch,s:DBSession=Depends(db)):
+    if not data.content.strip():fail('회고 내용을 입력하세요.')
+    review=get(s,Review,id);review.content=data.content.strip()
+    return save(s,review)
+
+@app.delete('/api/v1/reviews/{id}')
+def delete_review(id:str,s:DBSession=Depends(db)):
+    review=get(s,Review,id);s.delete(review);s.commit();return {'ok':True}
+
 @app.get('/api/v1/export')
 def export(s:DBSession=Depends(db)):
-    return {'schema_version':3,'exported_at':now(),'subjects':[dump(x) for x in s.scalars(select(Subject))],'tasks':[dump(x) for x in s.scalars(select(Task))],'sessions':[dump(x) for x in s.scalars(select(StudySession))],'intervals':[dump(x) for x in s.scalars(select(Interval))],'settings':dump(settings_row(s)),'goals':[dump(x) for x in s.scalars(select(Goal))],'milestones':[dump(x) for x in s.scalars(select(Milestone))],'schedule_rules':[dump(x) for x in s.scalars(select(ScheduleRule))]}
+    return {'schema_version':4,'exported_at':now(),'subjects':[dump(x) for x in s.scalars(select(Subject))],'tasks':[dump(x) for x in s.scalars(select(Task))],'sessions':[dump(x) for x in s.scalars(select(StudySession))],'intervals':[dump(x) for x in s.scalars(select(Interval))],'settings':dump(settings_row(s)),'goals':[dump(x) for x in s.scalars(select(Goal))],'milestones':[dump(x) for x in s.scalars(select(Milestone))],'schedule_rules':[dump(x) for x in s.scalars(select(ScheduleRule))],'reviews':[dump(x) for x in s.scalars(select(Review))]}
 
 def goal_view(s,o):
     return {**dump(o),'milestones':[dump(m) for m in s.scalars(select(Milestone).where(Milestone.goal_id==o.id).order_by(Milestone.sort_order,Milestone.id))]}

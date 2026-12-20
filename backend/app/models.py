@@ -110,3 +110,11 @@ class ScheduleRule(Base):
     end_date: Mapped[date]=mapped_column(Date)
     created_at: Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now)
     __table_args__=(CheckConstraint('weekdays_mask between 1 and 127',name='weekdays_mask_valid'),CheckConstraint('end_date >= start_date',name='rule_dates_valid'),UniqueConstraint('subject_id','title','weekdays_mask','start_date','end_date',name='uq_schedule_rule_definition'))
+
+class Review(Base):
+    __tablename__='reviews'
+    id: Mapped[str]=mapped_column(String(36),primary_key=True,default=uid)
+    review_date: Mapped[date]=mapped_column(Date,unique=True,index=True)
+    content: Mapped[str]=mapped_column(Text)
+    created_at: Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now)
+    updated_at: Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now,onupdate=now)
