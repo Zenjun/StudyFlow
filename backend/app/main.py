@@ -9,7 +9,7 @@ from sqlalchemy import select, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DBSession
 from .db import Session
-from .models import Subject, Task, StudySession, Interval, Timer, Settings, FinishKey, Goal, Milestone, now
+from .models import Subject, Task, StudySession, Interval, Timer, Settings, FinishKey, Goal, Milestone, ScheduleRule, now
 
 app=FastAPI(title='StudyFlow API')
 app.add_middleware(CORSMiddleware,allow_origins=os.getenv('CORS_ORIGINS','http://localhost:5173').split(','),allow_methods=['*'],allow_headers=['*'])
@@ -59,7 +59,12 @@ class TaskPatch(BaseModel):
     priority:Literal['low','medium','high']|None=None
     status:Literal['todo','in_progress','done']|None=None
     description:str|None=None
-class TimerStart(BaseModel): subject_id:str; task_id:str|None=None
+class TimerStart(BaseModel):
+    subject_id:str
+    task_id:str|None=None
+    mode:Literal['stopwatch','pomodoro']='stopwatch'
+    focus_minutes:int=Field(default=25,ge=1,le=180)
+    break_minutes:int=Field(default=5,ge=1,le=60)
 class TimerFinish(BaseModel): key:str=Field(min_length=1,max_length=100); note:str|None=None; focus_rating:int|None=Field(default=None,ge=1,le=5)
 class Manual(BaseModel):
     subject_id:str; task_id:str|None=None; started_at:datetime; ended_at:datetime
@@ -88,6 +93,15 @@ class MilestonePatch(BaseModel):
     title:str|None=Field(default=None,min_length=1,max_length=160)
     sort_order:int|None=None
     is_completed:bool|None=None
+class ScheduleRuleIn(BaseModel):
+    subject_id:str
+    title:str=Field(min_length=1,max_length=160)
+    description:str|None=None
+    estimated_minutes:int=Field(ge=1,le=1440)
+    priority:Literal['low','medium','high']='medium'
+    weekdays_mask:int=Field(ge=1,le=127)
+    start_date:date
+    end_date:date
 @app.get('/health')
 def health(): return {'ok':True}
 @app.get('/api/v1/subjects')
@@ -104,7 +118,7 @@ def patch_subject(id:str,data:SubjectPatch,s:DBSession=Depends(db)):
 @app.delete('/api/v1/subjects/{id}')
 def delete_subject(id:str,s:DBSession=Depends(db)):
     o=get(s,Subject,id)
-    if s.scalar(select(func.count()).select_from(Task).where(Task.subject_id==id)) or s.scalar(select(func.count()).select_from(StudySession).where(StudySession.subject_id==id)): fail('연결된 할 일이나 공부 기록이 있어 삭제할 수 없습니다.',409)
+    if s.scalar(select(func.count()).select_from(Task).where(Task.subject_id==id)) or s.scalar(select(func.count()).select_from(StudySession).where(StudySession.subject_id==id)) or s.scalar(select(func.count()).select_from(ScheduleRule).where(ScheduleRule.subject_id==id)): fail('연결된 할 일이나 공부 기록·반복 규칙이 있어 삭제할 수 없습니다.',409)
     s.delete(o);s.commit();return {'ok':True}
 @app.get('/api/v1/tasks')
 def tasks(from_date:date|None=Query(None,alias='from'),to:date|None=None,status:str|None=None,subject_id:str|None=None,s:DBSession=Depends(db)):
@@ -135,35 +149,99 @@ def delete_task(id:str,s:DBSession=Depends(db)):
     timer=s.get(Timer,1)
     if timer and timer.task_id==id:timer.task_id=None
     s.delete(o);s.commit();return {'ok':True}
+
+@app.get('/api/v1/schedule-rules')
+def schedule_rules(s:DBSession=Depends(db)):
+    return [dump(x) for x in s.scalars(select(ScheduleRule).order_by(ScheduleRule.created_at))]
+
+@app.post('/api/v1/schedule-rules',status_code=201)
+def create_schedule_rule(data:ScheduleRuleIn,s:DBSession=Depends(db)):
+    get(s,Subject,data.subject_id)
+    if data.end_date<data.start_date or (data.end_date-data.start_date).days>365:fail('반복 기간은 시작일부터 최대 1년입니다.')
+    existing=s.scalar(select(ScheduleRule).where(ScheduleRule.subject_id==data.subject_id,ScheduleRule.title==data.title,ScheduleRule.weekdays_mask==data.weekdays_mask,ScheduleRule.start_date==data.start_date,ScheduleRule.end_date==data.end_date))
+    if existing:return {**dump(existing),'created_tasks':0}
+    dates=[data.start_date+timedelta(days=offset) for offset in range((data.end_date-data.start_date).days+1)]
+    dates=[day for day in dates if data.weekdays_mask & (1<<day.weekday())]
+    if not dates:fail('선택한 기간에 해당하는 반복 요일이 없습니다.')
+    rule=ScheduleRule(**data.model_dump())
+    s.add(rule)
+    try:s.flush()
+    except IntegrityError:
+        s.rollback()
+        existing=s.scalar(select(ScheduleRule).where(ScheduleRule.subject_id==data.subject_id,ScheduleRule.title==data.title,ScheduleRule.weekdays_mask==data.weekdays_mask,ScheduleRule.start_date==data.start_date,ScheduleRule.end_date==data.end_date))
+        if existing:return {**dump(existing),'created_tasks':0}
+        fail('반복 규칙을 생성할 수 없습니다.',409)
+    for day in dates:
+        s.add(Task(subject_id=rule.subject_id,title=rule.title,description=rule.description,scheduled_date=day,occurrence_date=day,recurrence_rule_id=rule.id,estimated_minutes=rule.estimated_minutes,priority=rule.priority,status='todo'))
+    s.commit();s.refresh(rule)
+    return {**dump(rule),'created_tasks':len(dates)}
+
+@app.delete('/api/v1/schedule-rules/{id}')
+def delete_schedule_rule(id:str,s:DBSession=Depends(db)):
+    rule=get(s,ScheduleRule,id)
+    for task in s.scalars(select(Task).where(Task.recurrence_rule_id==id)):
+        task.recurrence_rule_id=None
+    s.delete(rule);s.commit();return {'ok':True}
 def timer_view(t):
     if not t:return None
     x=dump(t);x.pop('intervals_json');x['elapsed_seconds']=t.accumulated_seconds
     return x
+def sync_timer(s,t):
+    if not t or t.mode!='pomodoro':return
+    current=now()
+    if t.state=='running':
+        remaining=t.focus_minutes*60-(t.accumulated_seconds-t.cycle_start_seconds)
+        deadline=t.running_since+timedelta(seconds=max(0,remaining))
+        if current>=deadline:
+            spans=json.loads(t.intervals_json)
+            if deadline>t.running_since:
+                spans.append([t.running_since.isoformat(),deadline.isoformat()])
+            t.intervals_json=json.dumps(spans)
+            t.accumulated_seconds=t.cycle_start_seconds+t.focus_minutes*60
+            t.running_since=None
+            t.cycles_completed+=1
+            t.break_until=deadline+timedelta(minutes=t.break_minutes)
+            t.state='break' if current<t.break_until else 'ready'
+            s.commit()
+    elif t.state=='break' and current>=t.break_until:
+        t.state='ready';s.commit()
 @app.get('/api/v1/timer')
-def current_timer(s:DBSession=Depends(db)):return timer_view(s.get(Timer,1))
+def current_timer(s:DBSession=Depends(db)):
+    t=s.get(Timer,1);sync_timer(s,t);return timer_view(t)
 @app.post('/api/v1/timer/start')
 def start_timer(data:TimerStart,s:DBSession=Depends(db)):
     get(s,Subject,data.subject_id)
     if data.task_id and get(s,Task,data.task_id).subject_id!=data.subject_id:fail('할 일의 과목이 다릅니다.')
     if s.get(Timer,1):fail('진행 중인 타이머가 있습니다.',409)
-    t=Timer(id=1,subject_id=data.subject_id,task_id=data.task_id,state='running',started_at=now(),running_since=now(),accumulated_seconds=0,intervals_json='[]')
+    started=now()
+    t=Timer(id=1,subject_id=data.subject_id,task_id=data.task_id,state='running',started_at=started,running_since=started,accumulated_seconds=0,intervals_json='[]',mode=data.mode,focus_minutes=data.focus_minutes if data.mode=='pomodoro' else None,break_minutes=data.break_minutes if data.mode=='pomodoro' else None,cycle_start_seconds=0,cycles_completed=0)
     s.add(t);s.commit();return timer_view(t)
 @app.post('/api/v1/timer/pause')
 def pause_timer(s:DBSession=Depends(db)):
     t=s.get(Timer,1)
+    sync_timer(s,t)
     if not t or t.state!='running':fail('일시정지할 타이머가 없습니다.',409)
     end=now(); spans=json.loads(t.intervals_json);spans.append([t.running_since.isoformat(),end.isoformat()]);t.intervals_json=json.dumps(spans);t.accumulated_seconds+=max(0,int((end-t.running_since).total_seconds()));t.running_since=None;t.state='paused';s.commit();return timer_view(t)
 @app.post('/api/v1/timer/resume')
 def resume_timer(s:DBSession=Depends(db)):
     t=s.get(Timer,1)
+    sync_timer(s,t)
     if not t or t.state!='paused':fail('재개할 타이머가 없습니다.',409)
     t.running_since=now();t.state='running';s.commit();return timer_view(t)
+@app.post('/api/v1/timer/next')
+def next_pomodoro(s:DBSession=Depends(db)):
+    t=s.get(Timer,1);sync_timer(s,t)
+    if not t or t.mode!='pomodoro' or t.state!='ready':fail('휴식이 끝난 뒤 다음 집중을 시작할 수 있습니다.',409)
+    t.cycle_start_seconds=t.accumulated_seconds
+    t.running_since=now();t.break_until=None;t.state='running'
+    s.commit();return timer_view(t)
 @app.post('/api/v1/timer/finish')
 def finish_timer(data:TimerFinish,s:DBSession=Depends(db)):
     existing=s.get(FinishKey,data.key)
     if existing:return dump(get(s,StudySession,existing.session_id))
     t=s.get(Timer,1)
     if not t:fail('종료할 타이머가 없습니다.',409)
+    sync_timer(s,t)
     end=now();spans=json.loads(t.intervals_json)
     if t.state=='running':spans.append([t.running_since.isoformat(),end.isoformat()])
     focused=sum(max(0,int((datetime.fromisoformat(b)-datetime.fromisoformat(a)).total_seconds())) for a,b in spans)
@@ -227,7 +305,7 @@ def dashboard(day:date=Query(default_factory=lambda:datetime.now(KST).date(),ali
     return {**today,'week_seconds':week['total_seconds'],'streak':streak,'target_minutes':settings_row(s).daily_target_minutes,'tasks':[dump(x) for x in s.scalars(select(Task).where(Task.scheduled_date==day).order_by(Task.created_at))]}
 @app.get('/api/v1/export')
 def export(s:DBSession=Depends(db)):
-    return {'schema_version':2,'exported_at':now(),'subjects':[dump(x) for x in s.scalars(select(Subject))],'tasks':[dump(x) for x in s.scalars(select(Task))],'sessions':[dump(x) for x in s.scalars(select(StudySession))],'intervals':[dump(x) for x in s.scalars(select(Interval))],'settings':dump(settings_row(s)),'goals':[dump(x) for x in s.scalars(select(Goal))],'milestones':[dump(x) for x in s.scalars(select(Milestone))]}
+    return {'schema_version':3,'exported_at':now(),'subjects':[dump(x) for x in s.scalars(select(Subject))],'tasks':[dump(x) for x in s.scalars(select(Task))],'sessions':[dump(x) for x in s.scalars(select(StudySession))],'intervals':[dump(x) for x in s.scalars(select(Interval))],'settings':dump(settings_row(s)),'goals':[dump(x) for x in s.scalars(select(Goal))],'milestones':[dump(x) for x in s.scalars(select(Milestone))],'schedule_rules':[dump(x) for x in s.scalars(select(ScheduleRule))]}
 
 def goal_view(s,o):
     return {**dump(o),'milestones':[dump(m) for m in s.scalars(select(Milestone).where(Milestone.goal_id==o.id).order_by(Milestone.sort_order,Milestone.id))]}
